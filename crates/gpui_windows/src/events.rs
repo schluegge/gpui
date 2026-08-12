@@ -723,6 +723,21 @@ impl WindowsWindowInner {
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
         let this = self.clone();
+
+        if activated {
+            this.state.last_reported_modifiers.set(None);
+            this.state.last_reported_capslock.set(None);
+
+            if let Some(mut func) = this.state.callbacks.input.take() {
+                if let Some(input) =
+                    activation_modifier_resync_input(true, current_modifiers(), current_capslock())
+                {
+                    func(input);
+                }
+                this.state.callbacks.input.set(Some(func));
+            }
+        }
+
         self.executor
             .spawn(async move {
                 if let Some(mut func) = this.state.callbacks.active_status_change.take() {
@@ -1548,6 +1563,17 @@ fn is_virtual_key_pressed(vkey: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vkey.0 as i32) < 0 }
 }
 
+fn activation_modifier_resync_input(
+    activated: bool,
+    modifiers: Modifiers,
+    capslock: Capslock,
+) -> Option<PlatformInput> {
+    activated.then_some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+        modifiers,
+        capslock,
+    }))
+}
+
 #[inline]
 pub(crate) fn current_modifiers() -> Modifiers {
     Modifiers {
@@ -1601,5 +1627,31 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+#[cfg(test)]
+mod activation_modifier_resync_tests {
+    use super::activation_modifier_resync_input;
+    use gpui::{Capslock, Modifiers, PlatformInput};
+
+    #[test]
+    fn activation_resynchronizes_modifier_state() {
+        let input =
+            activation_modifier_resync_input(true, Modifiers::alt(), Capslock { on: false })
+                .expect("activation must emit a modifier synchronization event");
+
+        match input {
+            PlatformInput::ModifiersChanged(event) => {
+                assert_eq!(event.modifiers, Modifiers::alt());
+                assert_eq!(event.capslock, Capslock { on: false });
+            }
+            _ => panic!("activation emitted the wrong platform input event"),
+        }
+
+        assert!(
+            activation_modifier_resync_input(false, Modifiers::alt(), Capslock { on: false },)
+                .is_none()
+        );
     }
 }
