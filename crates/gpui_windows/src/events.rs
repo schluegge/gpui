@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use ::util::ResultExt;
 use anyhow::Context as _;
@@ -724,19 +724,12 @@ impl WindowsWindowInner {
         let activated = wparam.loword() > 0;
         let this = self.clone();
 
-        if activated {
-            this.state.last_reported_modifiers.set(None);
-            this.state.last_reported_capslock.set(None);
-
-            if let Some(mut func) = this.state.callbacks.input.take() {
-                if let Some(input) =
-                    activation_modifier_resync_input(true, current_modifiers(), current_capslock())
-                {
-                    func(input);
-                }
-                this.state.callbacks.input.set(Some(func));
-            }
-        }
+        resynchronize_modifiers_on_activation(
+            activated,
+            &this.state.last_reported_modifiers,
+            &this.state.last_reported_capslock,
+            &this.state.callbacks.input,
+        );
 
         self.executor
             .spawn(async move {
@@ -1563,19 +1556,53 @@ fn is_virtual_key_pressed(vkey: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vkey.0 as i32) < 0 }
 }
 
-fn activation_modifier_resync_input(
+#[cfg(test)]
+thread_local! {
+    static CURRENT_MODIFIERS_QUERY_COUNT: Cell<usize> = const { Cell::new(0) };
+    static CURRENT_CAPSLOCK_QUERY_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+fn resynchronize_modifiers_on_activation(
     activated: bool,
-    modifiers: Modifiers,
-    capslock: Capslock,
-) -> Option<PlatformInput> {
-    activated.then_some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-        modifiers,
-        capslock,
-    }))
+    last_reported_modifiers: &Cell<Option<Modifiers>>,
+    last_reported_capslock: &Cell<Option<Capslock>>,
+    input_callback: &Cell<Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>>,
+) {
+    if !activated {
+        return;
+    }
+
+    last_reported_modifiers.set(None);
+    last_reported_capslock.set(None);
+
+    if let Some(mut func) = input_callback.take() {
+        let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+            modifiers: current_modifiers(),
+            capslock: current_capslock(),
+        });
+        func(input);
+        input_callback.set(Some(func));
+    }
+}
+
+#[cfg(test)]
+fn reset_activation_query_counts() {
+    CURRENT_MODIFIERS_QUERY_COUNT.with(|count| count.set(0));
+    CURRENT_CAPSLOCK_QUERY_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn activation_query_counts() -> (usize, usize) {
+    let modifiers = CURRENT_MODIFIERS_QUERY_COUNT.with(Cell::get);
+    let capslock = CURRENT_CAPSLOCK_QUERY_COUNT.with(Cell::get);
+    (modifiers, capslock)
 }
 
 #[inline]
 pub(crate) fn current_modifiers() -> Modifiers {
+    #[cfg(test)]
+    CURRENT_MODIFIERS_QUERY_COUNT.with(|count| count.set(count.get() + 1));
+
     Modifiers {
         control: is_virtual_key_pressed(VK_CONTROL),
         alt: is_virtual_key_pressed(VK_MENU),
@@ -1587,6 +1614,9 @@ pub(crate) fn current_modifiers() -> Modifiers {
 
 #[inline]
 pub(crate) fn current_capslock() -> Capslock {
+    #[cfg(test)]
+    CURRENT_CAPSLOCK_QUERY_COUNT.with(|count| count.set(count.get() + 1));
+
     let on = unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 } > 0;
     Capslock { on }
 }
@@ -1632,26 +1662,93 @@ fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod activation_modifier_resync_tests {
-    use super::activation_modifier_resync_input;
-    use gpui::{Capslock, Modifiers, PlatformInput};
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui::{Capslock, DispatchEventResult, Modifiers, PlatformInput};
+
+    use super::{
+        activation_query_counts, reset_activation_query_counts,
+        resynchronize_modifiers_on_activation,
+    };
+
+    type InputCallback = Box<dyn FnMut(PlatformInput) -> DispatchEventResult>;
 
     #[test]
-    fn activation_resynchronizes_modifier_state() {
-        let input =
-            activation_modifier_resync_input(true, Modifiers::alt(), Capslock { on: false })
-                .expect("activation must emit a modifier synchronization event");
-
-        match input {
-            PlatformInput::ModifiersChanged(event) => {
-                assert_eq!(event.modifiers, Modifiers::alt());
-                assert_eq!(event.capslock, Capslock { on: false });
+    fn activation_resets_caches_queries_real_state_and_dispatches() {
+        let last_reported_modifiers = Cell::new(Some(Modifiers::alt()));
+        let last_reported_capslock = Cell::new(Some(Capslock { on: true }));
+        let dispatched = Rc::new(Cell::new(None::<(Modifiers, Capslock)>));
+        let dispatched_for_callback = dispatched.clone();
+        let input_callback: Cell<Option<InputCallback>> = Cell::new(Some(Box::new(move |input| {
+            match input {
+                PlatformInput::ModifiersChanged(event) => {
+                    dispatched_for_callback.set(Some((event.modifiers, event.capslock)));
+                }
+                _ => panic!("activation dispatched the wrong platform input event"),
             }
-            _ => panic!("activation emitted the wrong platform input event"),
-        }
+            DispatchEventResult::default()
+        })));
+
+        reset_activation_query_counts();
+        resynchronize_modifiers_on_activation(
+            true,
+            &last_reported_modifiers,
+            &last_reported_capslock,
+            &input_callback,
+        );
+
+        assert_eq!(last_reported_modifiers.get(), None);
+        assert_eq!(last_reported_capslock.get(), None);
+        assert_eq!(activation_query_counts(), (1, 1));
+        assert!(
+            dispatched.get().is_some(),
+            "activation did not dispatch ModifiersChanged"
+        );
+        assert!(
+            input_callback.take().is_some(),
+            "input callback was not restored"
+        );
+    }
+
+    #[test]
+    fn deactivation_does_not_resynchronize_modifier_state() {
+        let stale_modifiers = Some(Modifiers::alt());
+        let stale_capslock = Some(Capslock { on: true });
+        let last_reported_modifiers = Cell::new(stale_modifiers);
+        let last_reported_capslock = Cell::new(stale_capslock);
+        let input_callback: Cell<Option<InputCallback>> = Cell::new(Some(Box::new(|_| {
+            panic!("deactivation must not dispatch modifier state")
+        })));
+
+        reset_activation_query_counts();
+        resynchronize_modifiers_on_activation(
+            false,
+            &last_reported_modifiers,
+            &last_reported_capslock,
+            &input_callback,
+        );
+
+        assert_eq!(last_reported_modifiers.get(), stale_modifiers);
+        assert_eq!(last_reported_capslock.get(), stale_capslock);
+        assert_eq!(activation_query_counts(), (0, 0));
+        assert!(input_callback.take().is_some());
+    }
+
+    #[test]
+    fn handle_activate_msg_is_wired_to_modifier_resynchronization() {
+        let source = include_str!("events.rs");
+        let method_start = source
+            .find("fn handle_activate_msg(")
+            .expect("handle_activate_msg must exist");
+        let method_tail = &source[method_start..];
+        let method_end = method_tail
+            .find("\n    fn handle_create_msg")
+            .expect("handle_activate_msg must end before handle_create_msg");
+        let method = &method_tail[..method_end];
 
         assert!(
-            activation_modifier_resync_input(false, Modifiers::alt(), Capslock { on: false },)
-                .is_none()
+            method.contains("resynchronize_modifiers_on_activation("),
+            "handle_activate_msg is disconnected from modifier resynchronization"
         );
     }
 }
